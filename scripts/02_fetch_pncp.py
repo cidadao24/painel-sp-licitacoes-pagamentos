@@ -42,18 +42,6 @@ def load_parametros() -> dict:
         return json.load(f)
 
 
-def load_existing_contracts() -> list[dict]:
-    path = pathlib.Path("data/raw/pncp/contratos.json")
-    if not path.exists():
-        return []
-    try:
-        with path.open("r", encoding="utf-8") as f:
-            data = json.load(f)
-            return data if isinstance(data, list) else []
-    except Exception:
-        return []
-
-
 def fetch_paginated(endpoint: str, params: dict, diagnostics: FetchDiagnostics, strategy: str, timeout: int = 30) -> tuple[list, bool, str]:
     """Faz paginação em um endpoint PNCP com tentativas e backoff curto."""
     resultados: list = []
@@ -135,7 +123,6 @@ def strategy_params(base: dict) -> list[tuple[str, dict]]:
 
 def fetch_targeted_contracts(data_ini, data_fim, diagnostics: FetchDiagnostics) -> tuple[list[dict], int, int, list[dict]]:
     contratos: list[dict] = []
-    blocos = 0
     falhas = 0
     consecutive_failures = 0
     strategy_summary: list[dict] = []
@@ -144,9 +131,10 @@ def fetch_targeted_contracts(data_ini, data_fim, diagnostics: FetchDiagnostics) 
     chunks = list(date_chunks(data_ini, data_fim, chunk_days=7))
     chunks.reverse()
 
-    for inicio, fim in chunks:
+    for index, (inicio, fim) in enumerate(chunks):
         if consecutive_failures >= TARGETED_FAILURE_LIMIT:
             diagnostics.add(level="warning", message="Circuit breaker: coleta direcionada interrompida após falhas consecutivas.", consecutive_failures=consecutive_failures)
+            falhas += len(chunks) - index
             break
 
         base = {
@@ -157,7 +145,6 @@ def fetch_targeted_contracts(data_ini, data_fim, diagnostics: FetchDiagnostics) 
         bloco_ok = False
 
         for strategy, params in strategy_params(base):
-            blocos += 1
             lote, sucesso, erro = fetch_paginated("/v1/contratos", params, diagnostics, strategy, timeout=25)
             strategy_summary.append({
                 "strategy": strategy,
@@ -168,18 +155,18 @@ def fetch_targeted_contracts(data_ini, data_fim, diagnostics: FetchDiagnostics) 
                 "error": erro,
             })
             bloco_resultados.extend(lote)
-            if sucesso and lote:
+            if sucesso:
                 bloco_ok = True
                 consecutive_failures = 0
                 break
 
         contratos.extend(bloco_resultados)
-        if not bloco_ok and not bloco_resultados:
+        if not bloco_ok:
             falhas += 1
             consecutive_failures += 1
-            diagnostics.add(level="warning", endpoint="/v1/contratos", dataInicial=base["dataInicial"], dataFinal=base["dataFinal"], message="Nenhuma estratégia direcionada retornou contratos para este bloco.")
+            diagnostics.add(level="warning", endpoint="/v1/contratos", dataInicial=base["dataInicial"], dataFinal=base["dataFinal"], message="Nenhuma estratégia concluiu este bloco.", itens_parciais=len(bloco_resultados))
 
-    return contratos, blocos, falhas, strategy_summary
+    return contratos, len(chunks), falhas, strategy_summary
 
 
 def fetch_national_fallback(data_ini, data_fim, diagnostics: FetchDiagnostics) -> tuple[list[dict], int, int]:
@@ -222,15 +209,10 @@ def main():
         fallback = dedupe_contracts(fallback)
 
     contratos = dedupe_contracts(targeted + fallback)
-    existing_contracts = load_existing_contracts()
-    preserved_previous = False
-    if not contratos and existing_contracts:
-        diagnostics.add(level="warning", message="Coleta PNCP não retornou dados novos; preservando contratos brutos anteriores para evitar apagar o painel.", existing_contracts=len(existing_contracts))
-        contratos = existing_contracts
-        preserved_previous = True
-
-    falhas = targeted_falhas + fallback_falhas
-    blocos = targeted_blocos + fallback_blocos
+    # If the fallback covered the whole window, the attempted targeted
+    # strategy does not make the end result partial.
+    falhas = fallback_falhas if fallback_blocos else targeted_falhas
+    blocos = fallback_blocos if fallback_blocos else targeted_blocos
     sucesso = bool(contratos)
 
     outdir = pathlib.Path("data/raw/pncp")
@@ -249,7 +231,6 @@ def main():
                 "contracts_collected": len(contratos),
                 "targeted_contracts_collected": len(targeted),
                 "fallback_contracts_collected": len(fallback),
-                "preserved_previous_contracts": preserved_previous,
                 "target_strategy_summary": strategy_summary[:80],
             },
             f,
@@ -258,7 +239,7 @@ def main():
     with (outdir / "diagnostics.json").open("w", encoding="utf-8") as f:
         json.dump(list(diagnostics), f, ensure_ascii=False, indent=2)
 
-    print(f"[02] PNCP: contratos={len(contratos)}, targeted={len(targeted)}, fallback={len(fallback)}, preserved_previous={preserved_previous}, blocos={blocos}, falhas={falhas}, sucesso={sucesso}")
+    print(f"[02] PNCP: contratos={len(contratos)}, targeted={len(targeted)}, fallback={len(fallback)}, blocos={blocos}, falhas={falhas}, sucesso={sucesso}")
 
 
 if __name__ == "__main__":

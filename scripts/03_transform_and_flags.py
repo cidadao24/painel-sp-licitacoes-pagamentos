@@ -13,7 +13,7 @@ import pathlib
 import re
 import time
 from collections import defaultdict
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 
 import requests
 
@@ -24,6 +24,7 @@ if str(repo_root) not in sys.path:
     sys.path.insert(0, str(repo_root))
 
 from scripts.utils import parse_money, norm_text
+from scripts.pncp_snapshot import preserve_if_unusable
 from typing import Dict, Any
 
 
@@ -344,8 +345,12 @@ def main():
 
     contratos = load_json("data/raw/pncp/contratos.json")
     fetch_status = load_fetch_status()
-    fetch_failed = not bool(fetch_status.get("success", True))
+    fetch_failed = not bool(fetch_status.get("success", False))
     fetch_partial = bool(fetch_status.get("partial", False))
+    municipal_count = sum(is_municipio_sao_paulo_contract(c) for c in contratos)
+    if preserve_if_unusable(data_processed_dir, fetch_status, len(contratos), municipal_count):
+        print("[03] Última base municipal utilizável preservada.")
+        return
     cnpj_cache = load_cnpj_cache()
     cnpj_remaining = {"count": CNPJ_ENRICH_LIMIT}
 
@@ -416,6 +421,8 @@ def main():
         "fetch_status": fetch_status,
         "fetch_failed": bool(fetch_failed and not contratos),
         "fetch_partial": bool(fetch_partial),
+        "snapshot_stale": False,
+        "snapshot_as_of": datetime.now(timezone.utc).isoformat(timespec="seconds") if municipal_count else None,
         "raw_contracts_loaded": len(contratos),
         "contracts_after_filter": len(fatos_contratos),
         "suppliers_after_filter": len(fornecedores),
@@ -425,8 +432,8 @@ def main():
         "orgao_sample": orgao_sample,
         "accepted_org_sample": accepted_org_sample,
     }
-    if fetch_failed and contratos:
-        flags["warning"] = "Coleta PNCP parcial: alguns blocos falharam, mas os dados obtidos foram preservados no painel."
+    if (fetch_failed or fetch_partial) and fatos_contratos:
+        flags["warning"] = "Coleta PNCP incompleta e sem base anterior utilizável. Os resultados exibidos são parciais."
     elif fetch_failed:
         flags["warning"] = "Coleta PNCP falhou sem dados aproveitáveis."
     if contratos and not fatos_contratos:

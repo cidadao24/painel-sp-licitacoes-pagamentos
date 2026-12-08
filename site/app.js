@@ -41,6 +41,12 @@ function renderStatus(flags) {
   const partial = flags.fetch_partial || flags.fetch_status?.partial;
 
   let html = '';
+  if (flags.snapshot_stale) {
+    const asOf = new Date(flags.snapshot_as_of || '');
+    const dateText = Number.isNaN(asOf.getTime()) ? '' :
+      ` Base de ${asOf.toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' })}.`;
+    html += card(`<strong>Dados de uma coleta anterior.</strong>${dateText}`);
+  }
   if (partial) {
     html += card(`<strong>Coleta PNCP parcial.</strong><br>Foram coletados ${formatNumber(raw)} contratos brutos. ${failedChunks ?? '?'} de ${totalChunks ?? '?'} blocos tiveram falha ou resposta parcial.`);
   }
