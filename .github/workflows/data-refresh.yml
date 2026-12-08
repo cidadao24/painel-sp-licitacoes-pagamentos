@@ -44,26 +44,38 @@ jobs:
       - name: Commitar dados processados
         shell: bash
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add -- data/processed/{fatos_contratos,fatos_pagamentos,fornecedores,flags}.json
-          if git diff --cached --quiet; then
-            echo "Nenhuma alteração a ser commitada."
-          else
-            # Reject any unexpectedly large processed output before committing.
-            git diff --cached --name-only -z | while IFS= read -r -d '' path; do
-              bytes=$(git cat-file -s ":$path")
-              if (( bytes >= 100 * 1024 * 1024 )); then
-                echo "::error file=$path::Arquivo processado excede o limite de publicação."
-                exit 1
-              fi
-            done
-            git commit -m "chore(data): refresh $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
-            # Legacy raw files are tracked even though .gitignore lists them.
-            # Drop only their transient changes before rebasing this CI checkout.
-            if [[ -n "$(git ls-files -- data/raw/pncp)" ]]; then
-              git restore --worktree -- data/raw/pncp
+          # Publish from a separate checkout. The collectors may rewrite tracked
+          # files, but only these four outputs may reach the publication commit.
+          git status --porcelain=v1 --untracked-files=no
+          base=$(git rev-parse HEAD)
+          temp_dir=$(mktemp -d)
+          publish_dir="$temp_dir/publish"
+          trap 'git worktree remove --force "$publish_dir" 2>/dev/null || true; rmdir "$temp_dir" || true' EXIT
+          git worktree add --detach "$publish_dir" "$base"
+          outputs=(data/processed/{fatos_contratos,fatos_pagamentos,fornecedores,flags}.json)
+
+          for path in "${outputs[@]}"; do
+            bytes=$(stat -c '%s' -- "$path")
+            if (( bytes >= 100 * 1024 * 1024 )); then
+              echo "::error file=$path::Arquivo processado excede o limite de publicação."
+              exit 1
             fi
-            git pull --rebase origin main
-            git push origin HEAD:main
+            cp -- "$path" "$publish_dir/$path"
+          done
+          git -C "$publish_dir" add -- "${outputs[@]}"
+          if git -C "$publish_dir" diff --cached --quiet; then
+            echo "Nenhuma alteração a ser commitada."
+            exit 0
           fi
+
+          # Do not rebase an old snapshot over a newer refresh (or code change).
+          git fetch --no-tags origin refs/heads/main
+          if [[ "$(git rev-parse FETCH_HEAD)" != "$base" ]]; then
+            echo "::error::A main avançou durante a coleta; execute a atualização novamente."
+            exit 1
+          fi
+          git -C "$publish_dir" -c user.name="github-actions[bot]" \
+            -c user.email="github-actions[bot]@users.noreply.github.com" \
+            commit -m "chore(data): refresh $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          # A normal push also refuses a non-fast-forward concurrent update.
+          git -C "$publish_dir" push origin HEAD:refs/heads/main
