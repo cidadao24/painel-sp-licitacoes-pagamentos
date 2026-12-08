@@ -101,29 +101,45 @@ class RefreshTest(unittest.TestCase):
 
     def test_commit_step_does_not_push_tracked_large_raw_file(self):
         workflow = (ROOT / ".github" / "workflows" / "data-refresh.yml").read_text()
-        script = re.search(r"(?m)^      - name: Commitar dados processados\n        shell: bash\n        run: \|\n((?:^ {10}.*\n?)*)", workflow)[1]
+        script = re.search(r"(?m)^      - name: Commitar dados processados\n        shell: bash\n        run: \|\n((?:^ {10}.*\n?|^\n)*)", workflow)[1]
         script = "\n".join(line[10:] for line in script.splitlines())
         save(RAW / "contratos.json", [{"original": True}])
+        payments_raw = pathlib.Path("data/raw/sp/placeholder.json")
+        payments_raw.parent.mkdir(parents=True)
+        save(payments_raw, {"original": True})
         for name in FILES:
             save(PROCESSED / name, [])
         cmd("git", "add", ".")
         cmd("git", "commit", "-m", "Initial snapshot")
         cmd("git", "init", "--bare", "origin.git")
-        cmd("git", "remote", "add", "origin", "origin.git")
+        cmd("git", "remote", "add", "origin", str(pathlib.Path("origin.git").resolve()))
         cmd("git", "push", "-u", "origin", "main")
         with (RAW / "contratos.json").open("wb") as f:
             f.truncate(139_000_000)
+        save(payments_raw, {"rewritten": True})
         save(PROCESSED / "flags.json", {"updated": True})
         cmd("bash", "-eo", "pipefail", "-c", script)
         changed = cmd("git", "diff", "--name-only", "origin/main^", "origin/main").stdout.splitlines()
         self.assertEqual(changed, ["data/processed/flags.json"])
-        self.assertEqual(load(RAW / "contratos.json"), [{"original": True}])
+        self.assertEqual((RAW / "contratos.json").stat().st_size, 139_000_000)
+        self.assertEqual(load(payments_raw), {"rewritten": True})
+        published = cmd("git", "rev-parse", "origin/main").stdout.strip()
+        self.assertEqual(json.loads(cmd("git", "show", f"{published}:{payments_raw}").stdout), {"original": True})
+        self.assertEqual(json.loads(cmd("git", "show", f"{published}:{RAW / 'contratos.json'}").stdout), [{"original": True}])
+
+        # Our collector checkout still points to its initial revision. An
+        # independent publication advanced main, so this snapshot must not win.
+        save(PROCESSED / "flags.json", {"stale_update": True})
+        stale = cmd("bash", "-eo", "pipefail", "-c", script, check=False)
+        self.assertNotEqual(stale.returncode, 0)
+        self.assertIn("main avançou", stale.stdout)
+        self.assertEqual(cmd("git", "rev-parse", "origin/main").stdout.strip(), published)
         with (PROCESSED / "flags.json").open("wb") as f:
             f.truncate(105_000_000)
         blocked = cmd("bash", "-eo", "pipefail", "-c", script, check=False)
         self.assertNotEqual(blocked.returncode, 0)
         self.assertIn("excede o limite", blocked.stdout)
-        self.assertEqual(cmd("git", "rev-parse", "HEAD").stdout, cmd("git", "rev-parse", "origin/main").stdout)
+        self.assertEqual(cmd("git", "rev-parse", "origin/main").stdout.strip(), published)
 
 
 if __name__ == "__main__":
